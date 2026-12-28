@@ -103,6 +103,26 @@ class CliTests(unittest.TestCase):
                      "FOOTER-JUNK", "OUTSIDE-MAIN"):
             self.assertNotIn(junk, text, f"page chrome leaked into PDF: {junk}")
 
+    def test_hidden_content_not_rendered(self):
+        # display:none / hidden are the page's own "don't show this" marker;
+        # inline spans used to slip straight through into the printed text.
+        page = self.tmp / "hidden.html"
+        page.write_text(
+            "<html><head><title>Hidden Span Test</title></head><body><article>"
+            "<p>Visible text with <span style=\"display:none\">HIDDEN_SPAN</span>"
+            " and <span hidden>HIDDEN_ATTR</span> and "
+            "<span style=\"visibility: hidden\">HIDDEN_VIS</span> inside.</p>"
+            "<div style=\"display:none\">HIDDEN_BLOCK</div>"
+            "<p>Closing visible line.</p></article></body></html>")
+        out = self.tmp / "hidden.pdf"
+        proc = run_cli(str(page), "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = squash(pdf_text(out))
+        self.assertIn("Visibletextwith", text)
+        self.assertIn("Closingvisibleline", text)
+        for junk in ("HIDDEN_SPAN", "HIDDEN_ATTR", "HIDDEN_VIS", "HIDDEN_BLOCK"):
+            self.assertNotIn(junk, text, f"hidden element rendered: {junk}")
+
     def test_raw_keeps_whole_body(self):
         out = self.tmp / "raw.pdf"
         proc = run_cli(str(ARTICLE), "-o", str(out), "--raw", "-q")

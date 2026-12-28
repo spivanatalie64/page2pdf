@@ -507,6 +507,16 @@ class Builder:
             return Paragraph(plain, style, bulletText=bullet)
 
     # -- inline rendering -------------------------------------------------
+    def _is_hidden(self, el) -> bool:
+        """True for elements a browser would not paint: hidden attr or inline
+        display:none / visibility:hidden. Only the block walker checked these
+        before, so a <span style="display:none"> inside a paragraph came out as
+        text — the exact "hidden junk" the whole tool exists to avoid."""
+        if el.has_attr("hidden"):
+            return True
+        style = (el.get("style") or "").replace(" ", "").lower()
+        return "display:none" in style or "visibility:hidden" in style
+
     def _inline_text(self, child) -> str | None:
         """Escaped text for a NavigableString, or None for comments/doctypes."""
         from bs4 import NavigableString
@@ -541,6 +551,8 @@ class Builder:
             return ""
         name = child.name.lower()
         if name in JUNK_TAGS or name in ("wbr", "source", "track"):
+            return ""
+        if self._is_hidden(child):
             return ""
         # Void elements have no children, so the empty-inline check below
         # would throw them away if they weren't handled first.
@@ -652,10 +664,7 @@ class Builder:
         if not isinstance(el, Tag):
             return
         name = el.name.lower()
-        if name in JUNK_TAGS or el.has_attr("hidden"):
-            return
-        style_attr = (el.get("style") or "").replace(" ", "").lower()
-        if "display:none" in style_attr or "visibility:hidden" in style_attr:
+        if name in JUNK_TAGS or self._is_hidden(el):
             return
 
         if name in HEADING_TAGS:
