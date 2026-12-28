@@ -340,6 +340,14 @@ class RedirectTests(unittest.TestCase):
             "</article></main></body></html>"
         ).encode("utf-8")
 
+        # latin-1 body with C1 bytes the detector cannot place, so only a
+        # declared charset (header or meta) decodes "Café crème" correctly.
+        latin1_body = (
+            '<!doctype html><html><head>{head}<title>Latin One Page</title>'
+            "</head><body><article><p>Café crème \x81\x8d costs 5 EUR.</p>"
+            "</article></body></html>"
+        )
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):  # keep test output clean
                 pass
@@ -383,6 +391,18 @@ class RedirectTests(unittest.TestCase):
                                                body="SLOW-REFRESH-CONTENT"))
                 elif path == "/articles/real.html":
                     self._send(200, page)
+                elif path == "/latin1/declared":
+                    self._send(
+                        200,
+                        latin1_body.format(head="").encode("iso-8859-1"),
+                        ctype="text/html; charset=iso-8859-1",
+                    )
+                elif path == "/latin1/meta":
+                    self._send(
+                        200,
+                        latin1_body.format(head='<meta charset="iso-8859-1">').encode("iso-8859-1"),
+                        ctype="text/html",
+                    )
                 elif path == "/articles/pic.png":
                     self._send(200, PNG_8X8_RED, ctype="image/png")
                 else:
@@ -460,6 +480,17 @@ class RedirectTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("HTTP 404", proc.stderr)
         self.assertFalse(out.exists())
+
+    def test_declared_latin1_charset_is_trusted(self):
+        # An explicit charset=iso-8859-1 used to be discarded as if it were
+        # requests' made-up default, so "Café crème" printed as "Caf■ cr■me".
+        for path in ("/latin1/declared", "/latin1/meta"):
+            out = self.tmp / (path.strip("/").replace("/", "-") + ".pdf")
+            proc = run_cli(self.base + path, "-o", str(out), "-q")
+            self.assertEqual(proc.returncode, 0, (path, proc.stderr))
+            text = pdf_text(out)
+            self.assertIn("Café crème", text, path)
+            self.assertNotIn("\ufffd", text, path)
 
     # -- meta-refresh redirects -----------------------------------------
     def test_meta_refresh_followed(self):

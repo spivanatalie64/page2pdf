@@ -100,14 +100,32 @@ def _paper_size(name: str):
 # Fetching / loading
 # --------------------------------------------------------------------------
 
-def _decode_html(data: bytes, header_charset: str | None) -> str:
+def _header_charset(headers) -> str | None:
+    """Charset explicitly declared in the Content-Type header, or None.
+
+    Read it out of the header instead of using resp.encoding: requests fills
+    in ISO-8859-1 for text/* with no charset (the old RFC 2616 default), so
+    resp.encoding cannot tell a real declaration from that fallback. The old
+    code dropped every ISO-8859-1, which turned a declared latin-1 page into
+    "Caf■ cr■me" whenever the detector could not guess better.
+    """
+    m = re.search(r"""charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""",
+                  headers.get("Content-Type", ""), re.I)
+    return m.group(1) if m else None
+
+
+def _decode_html(data: bytes, header_charset: str | None,
+                 fallback_charset: str | None = None) -> str:
     encoding = header_charset
     if not encoding:
-        # Read the <meta charset> out of the head before falling back to utf-8.
+        # Read the <meta charset> out of the head before falling back. It wins
+        # over detection the way it does in a browser.
         head = data[:4096].decode("ascii", errors="ignore")
         m = re.search(r"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""", head, re.I)
         if m:
             encoding = m.group(1)
+    if not encoding:
+        encoding = fallback_charset
     try:
         return data.decode(encoding or "utf-8", errors="replace")
     except LookupError:
@@ -137,14 +155,11 @@ def _get_html(session, url: str, timeout: float) -> tuple[str, str]:
     if ctype and ctype not in ("text/html", "application/xhtml+xml") \
             and not ctype.startswith("text/"):
         _fail(f"not an HTML page (Content-Type: {ctype})")
-    # requests falls back to ISO-8859-1 for text/* when the server sends no
-    # charset, and that mangles every non-ASCII character. Trust the page.
-    charset = resp.encoding
-    if charset and charset.lower() == "iso-8859-1":
-        charset = None
-    if not charset:
-        charset = resp.apparent_encoding if resp.apparent_encoding != "ISO-8859-1" else None
-    return _decode_html(resp.content, charset), resp.url
+    # Explicit header charset first, then <meta charset>, then the detector's
+    # guess. resp.encoding is deliberately not used here: it carries requests'
+    # made-up ISO-8859-1 default and cannot be told apart from a declaration.
+    return _decode_html(resp.content, _header_charset(resp.headers),
+                        resp.apparent_encoding), resp.url
 
 
 def load_page(source: str, args) -> LoadedPage:
