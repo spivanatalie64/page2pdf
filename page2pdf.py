@@ -913,6 +913,49 @@ class Builder:
             self._emit(self._safe_para(f"[{esc(alt)}]", style))
 
     # -- tables -----------------------------------------------------------
+    def cell_inline(self, cell) -> str:
+        """Markup for one table cell.
+
+        A cell is a Paragraph, so it needs inline markup — but cells often hold
+        block children (a <ul> of tags, two <p>s). Plain inline() concatenates
+        those with nothing between them, so "<li>alpha</li><li>beta</li>" came
+        out as "alphabeta". Blocks become <br/>-separated chunks; img/br keep
+        their inline rendering so alt text still shows.
+        """
+        from bs4 import NavigableString, Tag
+
+        parts: list[str] = []
+        buf: list[str] = []
+
+        def flush_buf() -> None:
+            chunk = "".join(buf).strip()
+            buf.clear()
+            if chunk:
+                parts.append(chunk)
+
+        for child in cell.children:
+            if isinstance(child, NavigableString):
+                text = self._inline_text(child)
+                if text is not None:
+                    buf.append(text)
+                continue
+            if not isinstance(child, Tag):
+                continue
+            name = child.name.lower()
+            if name in JUNK_TAGS or self._is_hidden(child):
+                continue
+            if name in ("img", "br"):
+                buf.append(self.inline_child(child))
+            elif name in BLOCK_TAGS or self._wraps_block(child):
+                flush_buf()
+                piece = self.cell_inline(child).strip()
+                if piece:
+                    parts.append(piece)
+            else:
+                buf.append(self.inline_child(child))
+        flush_buf()
+        return "<br/>".join(parts)
+
     def emit_table(self, el, indent: float) -> None:
         from bs4 import Tag
         from reportlab.lib import colors
@@ -972,7 +1015,7 @@ class Builder:
                 if cell is None:
                     row.append("")
                     continue
-                markup = self.inline(cell).strip()
+                markup = self.cell_inline(cell).strip()
                 if not self._has_text(markup):
                     row.append("")
                     continue

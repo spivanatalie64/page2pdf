@@ -250,6 +250,24 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("¶", text)
         self.assertIn("Paragraphtexthere", text)
 
+    def test_table_cell_block_children_are_separated(self):
+        # A cell holding a list or two paragraphs must not run the words
+        # together: "alpha" "beta" is two cells' worth of text, not "alphabeta".
+        page = self.tmp / "cells.html"
+        page.write_text(
+            "<html><head><title>Cell Blocks</title></head><body><article>"
+            "<table><tr><th>Col</th><th>Other</th></tr>"
+            "<tr><td><ul><li>alpha</li><li>beta</li></ul></td>"
+            "<td><p>first para</p><p>second para</p></td></tr></table>"
+            "</article></body></html>")
+        out = self.tmp / "cells.pdf"
+        proc = run_cli(str(page), "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Don't squash: the separation is the newline between items.
+        text = pdf_text(out)
+        self.assertIn("alpha\nbeta", text)
+        self.assertIn("first para\nsecond para", text)
+
     # -- failures --------------------------------------------------------
     def test_missing_file_exits_1(self):
         proc = run_cli(str(self.tmp / "nope.html"))
