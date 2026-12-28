@@ -7,6 +7,7 @@ Everything here is offline: fixtures are local HTML files and data: images.
 
 from __future__ import annotations
 
+import base64
 import re
 import subprocess
 import sys
@@ -26,6 +27,12 @@ ARTICLE = FIXTURES / "article.html"
 EMPTY = FIXTURES / "empty.html"
 MALFORMED = FIXTURES / "malformed.html"
 SCRIPT = str(ROOT / "page2pdf.py")
+
+# 8x8 red square; served over real HTTP by RedirectTests.
+PNG_8X8_RED = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGO8Y2PDgA0wYRUdtBIADq8B"
+    "ZKyIl7AAAAAASUVORK5CYII="
+)
 
 
 def squash(text: str) -> str:
@@ -250,6 +257,135 @@ class CliTests(unittest.TestCase):
         proc = run_cli(str(self.tmp))
         self.assertEqual(proc.returncode, 1)
         self.assertIn("is a directory", proc.stderr)
+
+
+class RedirectTests(unittest.TestCase):
+    """Real HTTP on 127.0.0.1 so redirects are followed end to end.
+
+    requests follows redirects on its own, but the whole point here is that the
+    base URL (for relative links/images) and the displayed source URL must be
+    the *final* URL, not the one typed on the command line.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        page = (
+            '<!doctype html><html><head><meta charset="utf-8">'
+            "<title>Redirected Article</title></head><body>"
+            '<main><article><h1>Redirected Article</h1>'
+            '<p>Body text with a <a href="more.html">relative link</a>, a '
+            '<a href="/docs/root.html">root-relative link</a>, and a '
+            '<a href="../up.html">parent-relative link</a>.</p>'
+            '<figure><img src="pic.png" alt="Local pic">'
+            "<figcaption>pic caption</figcaption></figure>"
+            "</article></main></body></html>"
+        ).encode("utf-8")
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # keep test output clean
+                pass
+
+            def _send(self, code, body=b"", ctype="text/html; charset=utf-8", extra=None):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                for key, value in (extra or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if path == "/start":
+                    self._send(302, extra={"Location": "/articles/real.html"})
+                elif path == "/chain1":
+                    self._send(301, extra={"Location": "/chain2"})
+                elif path == "/chain2":
+                    self._send(302, extra={"Location": "/articles/real.html"})
+                elif path == "/loop":
+                    self._send(302, extra={"Location": "/loop"})
+                elif path == "/articles/real.html":
+                    self._send(200, page)
+                elif path == "/articles/pic.png":
+                    self._send(200, PNG_8X8_RED, ctype="image/png")
+                else:
+                    self._send(404, b"not found", ctype="text/plain")
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _uris(self, path):
+        reader = PdfReader(str(path))
+        uris = []
+        for page in reader.pages:
+            for annot in page.get("/Annots") or []:
+                action = annot.get_object().get("/A") or {}
+                if action.get("/URI"):
+                    uris.append(action["/URI"])
+        return reader, uris
+
+    def test_redirect_uses_final_url_as_base(self):
+        out = self.tmp / "start.pdf"
+        proc = run_cli(self.base + "/start", "-o", str(out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        reader, uris = self._uris(out)
+        final = self.base + "/articles/real.html"
+        # Relative links resolve against the redirected-to URL, not /start.
+        self.assertIn(self.base + "/articles/more.html", uris)
+        self.assertIn(self.base + "/docs/root.html", uris)
+        self.assertIn(self.base + "/up.html", uris)
+        self.assertFalse(any("/start" in u for u in uris), uris)
+
+        # Relative image loaded from the final directory.
+        self.assertGreaterEqual(len(reader.pages[0].images), 1)
+
+        # Title, header/source URL and footer all show the final URL.
+        self.assertIn("Redirected Article", reader.metadata.title)
+        text = pdf_text(out)
+        self.assertIn(final, text)
+        self.assertNotIn("/start", text)
+        self.assertIn("Page 1 of 1", text)
+
+    def test_redirect_chain(self):
+        out = self.tmp / "chain.pdf"
+        proc = run_cli(self.base + "/chain1", "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reader, uris = self._uris(out)
+        self.assertIn(self.base + "/articles/more.html", uris)
+        self.assertGreaterEqual(len(reader.pages[0].images), 1)
+        self.assertIn(self.base + "/articles/real.html", pdf_text(out))
+
+    def test_redirect_loop_exits_1(self):
+        out = self.tmp / "loop.pdf"
+        proc = run_cli(self.base + "/loop", "-o", str(out))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("fetch failed", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_http_404_exits_1(self):
+        out = self.tmp / "404.pdf"
+        proc = run_cli(self.base + "/does-not-exist", "-o", str(out))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("HTTP 404", proc.stderr)
+        self.assertFalse(out.exists())
 
 
 class UnitTests(unittest.TestCase):

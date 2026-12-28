@@ -92,11 +92,13 @@ page2pdf ./saved-page.html --raw                     # offline, whole body
 python3 -m unittest discover -s tests -v
 ```
 
-27 tests, all offline (fixture HTML + `data:` images). Cover: conversion of
-every supported element, chrome stripping, `--raw`, special characters and
-escaped tags, clickable link annotations, image embedding and `--no-images`,
-footer, output naming, stdout mode, paper/margin/font-size, malformed HTML,
-exit codes, and the title/ref resolver units.
+31 tests, all offline (fixture HTML, `data:` images, and a throwaway HTTP
+server on 127.0.0.1 for redirects). Cover: conversion of every supported
+element, chrome stripping, `--raw`, special characters and escaped tags,
+clickable link annotations, image embedding and `--no-images`, footer, output
+naming, stdout mode, paper/margin/font-size, malformed HTML, exit codes,
+redirects (301/302 chains, relative links/images resolved against the final
+URL, redirect loop and 404 failures), and the title/ref resolver units.
 
 ## Not in scope
 
