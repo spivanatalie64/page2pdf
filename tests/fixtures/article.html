@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Flame in the Voice — Example Site</title>
+</head>
+<body>
+<header class="site-header">
+  <nav><a href="/">SITE-NAV-HOME</a> <a href="/about">SITE-NAV-ABOUT</a></nav>
+</header>
+<aside class="sidebar"><p>SIDEBAR-JUNK</p></aside>
+<main>
+<article>
+  <header><h1>The Flame in the Voice</h1></header>
+  <p>Lead paragraph with a <a href="https://example.org/abs">absolute link</a>,
+     <strong>bold words</strong>, <em>italic words</em>, and <code>inline_code()</code>.</p>
+  <p>Escaping check: 5 &lt; 6 &amp; "straight quotes" and &lt;script&gt;alert(1)&lt;/script&gt; end.</p>
+  <h2>Section Two</h2>
+  <p>Second section body text that should follow the heading.</p>
+  <ul>
+    <li>First bullet item</li>
+    <li>Second bullet item with <b>bold inline</b>
+      <ul>
+        <li>Nested bullet alpha</li>
+        <li>Nested bullet beta</li>
+      </ul>
+    </li>
+  </ul>
+  <ol start="3">
+    <li>Third numbered item</li>
+    <li>Fourth numbered item</li>
+  </ol>
+  <blockquote><p>Quoted paragraph inside a blockquote.</p></blockquote>
+  <pre><code>def hello():
+    return "world"
+</code></pre>
+  <table>
+    <thead><tr><th>Name</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>alpha</td><td>1</td></tr>
+      <tr><td colspan="2">spanning cell text</td></tr>
+    </tbody>
+  </table>
+  <hr>
+  <figure>
+    <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGO8Y2PDgA0wYRUdtBIADq8BZKyIl7AAAAAASUVORK5CYII=" alt="Tiny red square">
+    <figcaption>A tiny figure caption.</figcaption>
+  </figure>
+  <p>Wrapped image link:
+    <a href="https://example.org/full-size"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAYAAAAECAIAAAAiZtkUAAAAFElEQVR4nGPUiDrBgAqYGDAAcUIAYEABUiFrNjcAAAAASUVORK5CYII=" alt="Wrapped icon alt"></a>
+  </p>
+  <p>Final paragraph in the article.</p>
+</article>
+</main>
+<footer class="site-footer"><p>FOOTER-JUNK</p></footer>
+<p>OUTSIDE-MAIN paragraph that reading mode should drop.</p>
+</body>
+</html>
