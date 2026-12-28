@@ -1,0 +1,1 @@
+Why: redirects were the one thing I couldn't prove with fixture files, and base-URL resolution is exactly the kind of thing that silently breaks. A real local HTTP server exercises requests' redirect handling plus our resp.url wiring in load_page. Also pins the failure modes: redirect loop → exit 1 'fetch failed', 404 → exit 1, no output file left behind.
