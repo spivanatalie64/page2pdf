@@ -259,6 +259,15 @@ class CliTests(unittest.TestCase):
         self.assertIn("is a directory", proc.stderr)
 
 
+def _meta_stub(content: str, title: str = "Redirecting", body: str = "Redirecting...") -> bytes:
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<title>{title}</title>"
+        f'<meta http-equiv="refresh" content="{content}">'
+        f"</head><body><p>{body}</p></body></html>"
+    ).encode("utf-8")
+
+
 class RedirectTests(unittest.TestCase):
     """Real HTTP on 127.0.0.1 so redirects are followed end to end.
 
@@ -307,6 +316,24 @@ class RedirectTests(unittest.TestCase):
                     self._send(302, extra={"Location": "/articles/real.html"})
                 elif path == "/loop":
                     self._send(302, extra={"Location": "/loop"})
+                elif path == "/meta":
+                    self._send(200, _meta_stub("0; url=/articles/real.html"))
+                elif path == "/articles/meta-relative.html":
+                    self._send(200, _meta_stub("0; URL='real.html'"))
+                elif path == "/meta-to-chain":
+                    self._send(200, _meta_stub("0; url=/chain1"))
+                elif path == "/meta-loop-a":
+                    self._send(200, _meta_stub("0; url=/meta-loop-b"))
+                elif path == "/meta-loop-b":
+                    self._send(200, _meta_stub("0; url=/meta-loop-a"))
+                elif path == "/meta-self":
+                    self._send(200, _meta_stub("5; url=/meta-self",
+                                               title="Self Refresh Page",
+                                               body="SELF-REFRESH-CONTENT"))
+                elif path == "/meta-slow":
+                    self._send(200, _meta_stub("3600; url=/articles/real.html",
+                                               title="Slow Refresh Page",
+                                               body="SLOW-REFRESH-CONTENT"))
                 elif path == "/articles/real.html":
                     self._send(200, page)
                 elif path == "/articles/pic.png":
@@ -387,6 +414,63 @@ class RedirectTests(unittest.TestCase):
         self.assertIn("HTTP 404", proc.stderr)
         self.assertFalse(out.exists())
 
+    # -- meta-refresh redirects -----------------------------------------
+    def test_meta_refresh_followed(self):
+        out = self.tmp / "meta.pdf"
+        proc = run_cli(self.base + "/meta", "-o", str(out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        reader, uris = self._uris(out)
+        final = self.base + "/articles/real.html"
+        self.assertIn(self.base + "/articles/more.html", uris)
+        self.assertNotIn("/meta", "".join(uris))
+        self.assertGreaterEqual(len(reader.pages[0].images), 1)
+        self.assertIn("Redirected Article", reader.metadata.title)
+        text = pdf_text(out)
+        self.assertIn(final, text)
+        self.assertNotIn("/meta", text)
+
+    def test_meta_refresh_relative_url(self):
+        out = self.tmp / "metarel.pdf"
+        proc = run_cli(self.base + "/articles/meta-relative.html", "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reader, uris = self._uris(out)
+        # "real.html" resolved against its own directory, URL quoted with '
+        self.assertIn(self.base + "/articles/more.html", uris)
+        self.assertIn("Redirected Article", reader.metadata.title)
+        self.assertIn(self.base + "/articles/real.html", pdf_text(out))
+
+    def test_meta_refresh_into_http_redirect_chain(self):
+        out = self.tmp / "metachain.pdf"
+        proc = run_cli(self.base + "/meta-to-chain", "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reader, uris = self._uris(out)
+        self.assertIn(self.base + "/articles/more.html", uris)
+        self.assertIn("Redirected Article", reader.metadata.title)
+
+    def test_meta_refresh_loop_exits_1(self):
+        out = self.tmp / "metaloop.pdf"
+        proc = run_cli(self.base + "/meta-loop-a", "-o", str(out))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("meta refresh loop", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_short_self_refresh_is_a_reload_not_redirect(self):
+        out = self.tmp / "metaself.pdf"
+        proc = run_cli(self.base + "/meta-self", "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reader = PdfReader(str(out))
+        self.assertIn("Self Refresh Page", reader.metadata.title)
+        self.assertIn("SELF-REFRESH-CONTENT", squash(pdf_text(out)))
+
+    def test_long_delay_refresh_not_followed(self):
+        out = self.tmp / "metaslow.pdf"
+        proc = run_cli(self.base + "/meta-slow", "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reader = PdfReader(str(out))
+        self.assertIn("Slow Refresh Page", reader.metadata.title)
+        self.assertIn("SLOW-REFRESH-CONTENT", squash(pdf_text(out)))
+
 
 class UnitTests(unittest.TestCase):
     def test_clean_title(self):
@@ -453,6 +537,28 @@ class UnitTests(unittest.TestCase):
         self.assertIn("1 &lt; 2", markup)
         self.assertIn("<br/>", markup)
         self.assertNotIn("<a ", markup)
+
+    def test_meta_refresh_target_parsing(self):
+        def target(html):
+            return page2pdf.meta_refresh_target(page2pdf.make_soup(html))
+
+        self.assertEqual(
+            target('<meta http-equiv="refresh" content="0; url=/next.html">'),
+            (0.0, "/next.html"),
+        )
+        self.assertEqual(
+            target("<meta http-equiv=REFRESH content=\"3;URL='/a b/c.html'\">"),
+            (3.0, "/a b/c.html"),
+        )
+        self.assertEqual(
+            target('<meta http-equiv="refresh" content="0;url=https://x.test/y">'),
+            (0.0, "https://x.test/y"),
+        )
+        # Bare delay = reload, not a redirect; junk and missing content = None.
+        self.assertIsNone(target('<meta http-equiv="refresh" content="5">'))
+        self.assertIsNone(target('<meta http-equiv="refresh" content="soon">'))
+        self.assertIsNone(target('<meta http-equiv="refresh">'))
+        self.assertIsNone(target('<meta charset="utf-8">'))
 
     def test_strip_junk_keeps_article_header(self):
         soup = page2pdf.make_soup(

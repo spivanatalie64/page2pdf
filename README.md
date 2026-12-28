@@ -66,8 +66,12 @@ page2pdf ./saved-page.html --raw                     # offline, whole body
 
 ## How it works
 
-1. **Fetch** — `requests` with a timeout and User-Agent. Fixes `requests`'
-   ISO-8859-1 fallback via the page's real charset so non-ASCII text survives.
+1. **Fetch** — `requests` with a timeout and User-Agent. Follows HTTP
+   redirects (relative links/images resolve against the final URL), then
+   follows HTML `<meta http-equiv="refresh">` stubs with a delay up to 10 s,
+   at most 5 hops, loop-guarded (a refresh to itself counts as a reload, not a
+   redirect; a loop exits 1). Fixes `requests`' ISO-8859-1 fallback via the
+   page's real charset so non-ASCII text survives.
 2. **Pick the title** — `<title>`, else first `<h1>`, else the URL. A trailing
    site name on a long title (`Article — Site`) is dropped only when the head
    looks like a title and the tail is short.
@@ -92,19 +96,23 @@ page2pdf ./saved-page.html --raw                     # offline, whole body
 python3 -m unittest discover -s tests -v
 ```
 
-31 tests, all offline (fixture HTML, `data:` images, and a throwaway HTTP
+38 tests, all offline (fixture HTML, `data:` images, and a throwaway HTTP
 server on 127.0.0.1 for redirects). Cover: conversion of every supported
 element, chrome stripping, `--raw`, special characters and escaped tags,
 clickable link annotations, image embedding and `--no-images`, footer, output
 naming, stdout mode, paper/margin/font-size, malformed HTML, exit codes,
-redirects (301/302 chains, relative links/images resolved against the final
-URL, redirect loop and 404 failures), and the title/ref resolver units.
+HTTP redirects (301/302 chains, relative links/images resolved against the
+final URL, redirect loop and 404 failures), meta-refresh redirects (followed,
+relative targets, into an HTTP chain, loop → exit 1, self-refresh and long
+delays left alone), and the title/ref/meta-refresh-parser units.
 
 ## Not in scope
 
 - JavaScript-rendered pages — those need a browser (Acreetion Surf).
 - Original CSS fidelity — this is a reading copy, not a screenshot.
 - Rewriting non-image assets or relative links on local files without a base URL.
+- `Refresh:` HTTP response headers (rare; requests doesn't follow them) and
+  meta-refresh on local files (no session to fetch the next hop).
 
 ## License
 

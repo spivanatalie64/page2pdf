@@ -122,6 +122,31 @@ class LoadedPage:
     session: object | None    # requests.Session, kept for image fetches
 
 
+def _get_html(session, url: str, timeout: float) -> tuple[str, str]:
+    """GET one http(s) URL and return (html, final_url_after_http_redirects)."""
+    import requests
+
+    try:
+        resp = session.get(url, timeout=timeout)
+    except requests.RequestException as exc:
+        _fail(f"fetch failed: {exc}")
+    if resp.status_code >= 400:
+        _fail(f"fetch failed: HTTP {resp.status_code} {resp.reason}")
+    ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    # Catch PDFs/images handed to us as a URL before bs4 makes soup out of them.
+    if ctype and ctype not in ("text/html", "application/xhtml+xml") \
+            and not ctype.startswith("text/"):
+        _fail(f"not an HTML page (Content-Type: {ctype})")
+    # requests falls back to ISO-8859-1 for text/* when the server sends no
+    # charset, and that mangles every non-ASCII character. Trust the page.
+    charset = resp.encoding
+    if charset and charset.lower() == "iso-8859-1":
+        charset = None
+    if not charset:
+        charset = resp.apparent_encoding if resp.apparent_encoding != "ISO-8859-1" else None
+    return _decode_html(resp.content, charset), resp.url
+
+
 def load_page(source: str, args) -> LoadedPage:
     source = source.strip()
     parsed = urlsplit(source)
@@ -135,26 +160,8 @@ def load_page(source: str, args) -> LoadedPage:
             "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
             "Accept-Encoding": "gzip, deflate",
         })
-        try:
-            resp = session.get(source, timeout=args.timeout)
-        except requests.RequestException as exc:
-            _fail(f"fetch failed: {exc}")
-        if resp.status_code >= 400:
-            _fail(f"fetch failed: HTTP {resp.status_code} {resp.reason}")
-        ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
-        # Catch PDFs/images handed to us as a URL before bs4 makes soup out of them.
-        if ctype and ctype not in ("text/html", "application/xhtml+xml") \
-                and not ctype.startswith("text/"):
-            _fail(f"not an HTML page (Content-Type: {ctype})")
-        # requests falls back to ISO-8859-1 for text/* when the server sends no
-        # charset, and that mangles every non-ASCII character. Trust the page.
-        charset = resp.encoding
-        if charset and charset.lower() == "iso-8859-1":
-            charset = None
-        if not charset:
-            charset = resp.apparent_encoding if resp.apparent_encoding != "ISO-8859-1" else None
-        html = _decode_html(resp.content, charset)
-        return LoadedPage(html, resp.url, resp.url, session)
+        html, final_url = _get_html(session, source, args.timeout)
+        return LoadedPage(html, final_url, final_url, session)
 
     # Local path or file:// — offline runs and the test suite go through here.
     if parsed.scheme == "file":
@@ -186,6 +193,83 @@ def make_soup(html: str):
         return BeautifulSoup(html, "lxml")
     except Exception:
         return BeautifulSoup(html, "html.parser")
+
+
+# Meta-refresh is the web's oldest redirect: a <meta http-equiv="refresh"> in
+# the head, usually a whole page whose only job is to send you elsewhere.
+# Only short delays are treated as redirects; a page that reloads itself after
+# an hour is page behaviour, not a hop.
+META_REFRESH_MAX_DELAY = 10.0
+META_REFRESH_MAX_HOPS = 5
+
+_REFRESH_CONTENT_RE = re.compile(
+    r"""^\s*([0-9]*\.?[0-9]+)\s*(?:[;,]\s*(?:url\s*=\s*)?(.*))?$""", re.I | re.S
+)
+
+
+def meta_refresh_target(soup) -> tuple[float, str] | None:
+    """Find <meta http-equiv="refresh" content="N; url=TARGET">.
+
+    Returns (delay_seconds, target_url) when there is a target, else None.
+    A bare "content=N" is a reload of the same page, not a redirect.
+    """
+    for meta in soup.find_all("meta"):
+        if (meta.get("http-equiv") or "").strip().lower() != "refresh":
+            continue
+        content = collapse(meta.get("content") or "").strip()
+        m = _REFRESH_CONTENT_RE.match(content)
+        if not m:
+            continue
+        try:
+            delay = float(m.group(1))
+        except ValueError:
+            continue
+        target = (m.group(2) or "").strip()
+        # Real-world markup writes url='x.html', url="x.html", or URL=x.html
+        target = target.strip("'\"<> \t\r\n")
+        if target:
+            return delay, target
+    return None
+
+
+def follow_meta_refresh(page: LoadedPage, soup, args) -> tuple[LoadedPage, object]:
+    """Follow meta-refresh stubs, loop-guarded, and re-parse the final page.
+
+    The hop count is capped and visited URLs are remembered so a redirect page
+    pointing at itself (or a pair pointing at each other) fails loudly instead
+    of spinning.
+    """
+    # Local files have no session to fetch the next hop with.
+    if page.session is None:
+        return page, soup
+    seen = {page.display_url}
+    hops = 0
+    while True:
+        found = meta_refresh_target(soup)
+        if not found:
+            return page, soup
+        delay, target = found
+        if delay > META_REFRESH_MAX_DELAY:
+            return page, soup
+        try:
+            nxt = urljoin(page.base_url or page.display_url or "", target)
+            scheme = urlsplit(nxt).scheme.lower()
+        except ValueError:
+            return page, soup
+        if scheme not in ("http", "https"):
+            return page, soup
+        if nxt == page.display_url:
+            # Refresh to itself: a reload, not a redirect.
+            return page, soup
+        if nxt in seen:
+            _fail(f"meta refresh loop: {nxt}")
+        hops += 1
+        if hops > META_REFRESH_MAX_HOPS:
+            _fail(f"too many meta refresh redirects (>{META_REFRESH_MAX_HOPS})")
+        html, final_url = _get_html(page.session, nxt, args.timeout)
+        page = LoadedPage(html, final_url, final_url, page.session)
+        soup = make_soup(html)
+        seen.add(page.display_url)
 
 
 # --------------------------------------------------------------------------
@@ -1111,6 +1195,9 @@ def main(argv=None) -> int:
     soup = make_soup(page.html)
     if soup is None:
         _fail("could not parse the page")
+        # Meta-refresh stubs are HTML redirects, not HTTP ones; requests won't
+        # follow them, so do it here before reading the title or the body.
+    page, soup = follow_meta_refresh(page, soup, args)
 
     title = extract_title(soup)
     derived = derive_output_name(title, args.url)
