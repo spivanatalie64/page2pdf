@@ -1,0 +1,334 @@
+"""Tests for page2pdf. Run from the repo root:
+
+    python3 -m unittest discover -s tests -v
+
+Everything here is offline: fixtures are local HTML files and data: images.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from pypdf import PdfReader
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import page2pdf  # noqa: E402
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+ARTICLE = FIXTURES / "article.html"
+EMPTY = FIXTURES / "empty.html"
+MALFORMED = FIXTURES / "malformed.html"
+SCRIPT = str(ROOT / "page2pdf.py")
+
+
+def squash(text: str) -> str:
+    """PDF text extraction inserts line breaks and hyphens; compare without space."""
+    return re.sub(r"\s+", "", text)
+
+
+def run_cli(*args, cwd=None):
+    return subprocess.run(
+        [sys.executable, SCRIPT, *args],
+        capture_output=True, text=True, cwd=cwd, timeout=120,
+    )
+
+
+def pdf_text(path) -> str:
+    reader = PdfReader(str(path))
+    return "\n".join((page.extract_text() or "") for page in reader.pages)
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    # -- happy path ------------------------------------------------------
+    def test_basic_conversion(self):
+        out = self.tmp / "article.pdf"
+        proc = run_cli(str(ARTICLE), "-o", str(out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"wrote {out}", proc.stdout)
+        self.assertTrue(out.exists())
+        self.assertEqual(out.read_bytes()[:5], b"%PDF-")
+
+        reader = PdfReader(str(out))
+        self.assertGreaterEqual(len(reader.pages), 1)
+        self.assertIn("The Flame in the Voice", reader.metadata.title)
+        text = squash(pdf_text(out))
+        for expected in (
+            "Leadparagraphwitha",
+            "absolute link",
+            "bold words",
+            "italic words",
+            "inline_code()",
+            "SectionTwo",
+            "Firstbulletitem",
+            "Nestedbulletalpha",
+            "Nestedbulletbeta",
+            "Thirdnumbereditem",
+            "Fourthnumbereditem",
+            "Quotedparagraphinsideablockquote",
+            'defhello():',
+            'return"world"',
+            "alpha",
+            "spanningcelltext",
+            "A tiny figure caption",
+            "Finalparagraphinthearticle",
+        ):
+            self.assertIn(squash(expected), text, f"missing from PDF: {expected!r}")
+
+    def test_reading_mode_drops_chrome(self):
+        out = self.tmp / "article.pdf"
+        run_cli(str(ARTICLE), "-o", str(out), "-q")
+        text = squash(pdf_text(out))
+        for junk in ("SITE-NAV-HOME", "SITE-NAV-ABOUT", "SIDEBAR-JUNK",
+                     "FOOTER-JUNK", "OUTSIDE-MAIN"):
+            self.assertNotIn(junk, text, f"page chrome leaked into PDF: {junk}")
+
+    def test_raw_keeps_whole_body(self):
+        out = self.tmp / "raw.pdf"
+        proc = run_cli(str(ARTICLE), "-o", str(out), "--raw", "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = squash(pdf_text(out))
+        self.assertIn("OUTSIDE-MAIN", text)
+        self.assertIn("Finalparagraphinthearticle", text)
+
+    def test_special_characters_survive(self):
+        out = self.tmp / "article.pdf"
+        run_cli(str(ARTICLE), "-o", str(out), "-q")
+        text = squash(pdf_text(out))
+        self.assertIn('5<6&"straightquotes"', text)
+        # The escaped <script> tag must come through as literal text, not vanish.
+        self.assertIn("alert(1)", text)
+
+    def test_title_printed_once(self):
+        # The <h1> matches the cleaned <title>, so the header block must not
+        # duplicate it.
+        out = self.tmp / "article.pdf"
+        run_cli(str(ARTICLE), "-o", str(out), "-q")
+        text = squash(pdf_text(out))
+        self.assertEqual(text.count(squash("TheFlameintheVoice")), 1, text[:400])
+
+    def test_title_when_no_matching_h1(self):
+        page = self.tmp / "notitle.html"
+        page.write_text("<html><head><title>Standalone Doc Title</title></head>"
+                        "<body><article><p>Body paragraph only.</p></article></body></html>")
+        out = self.tmp / "notitle.pdf"
+        proc = run_cli(str(page), "-o", str(out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = squash(pdf_text(out))
+        self.assertIn("StandaloneDocTitle", text)
+        self.assertIn("Bodyparagraphonly", text)
+
+    def test_links_are_clickable(self):
+        out = self.tmp / "article.pdf"
+        run_cli(str(ARTICLE), "-o", str(out), "-q")
+        reader = PdfReader(str(out))
+        uris = []
+        for page in reader.pages:
+            for annot in page.get("/Annots") or []:
+                obj = annot.get_object()
+                action = obj.get("/A") or {}
+                if action.get("/URI"):
+                    uris.append(action["/URI"])
+        self.assertIn("https://example.org/abs", uris)
+
+    def test_image_embedded_and_disabled(self):
+        out = self.tmp / "img.pdf"
+        run_cli(str(ARTICLE), "-o", str(out), "-q")
+        reader = PdfReader(str(out))
+        # Figure image plus the image wrapped in an <a>.
+        self.assertGreaterEqual(len(reader.pages[0].images), 2)
+        self.assertNotIn("[Wrappediconalt]", squash(pdf_text(out)))
+
+        out2 = self.tmp / "noimg.pdf"
+        run_cli(str(ARTICLE), "-o", str(out2), "--no-images", "-q")
+        reader2 = PdfReader(str(out2))
+        self.assertEqual(len(reader2.pages[0].images), 0)
+        # Without the image, the alt text stands in.
+        self.assertIn("[Tinyredsquare]", squash(pdf_text(out2)))
+
+    def test_footer_and_no_footer(self):
+        out = self.tmp / "foot.pdf"
+        run_cli(str(ARTICLE), "-o", str(out), "-q")
+        self.assertIn("Page 1 of 1", pdf_text(out))
+
+        out2 = self.tmp / "nofoot.pdf"
+        run_cli(str(ARTICLE), "-o", str(out2), "--no-footer", "-q")
+        self.assertNotIn("Page 1 of", pdf_text(out2))
+
+    def test_default_output_name_from_title(self):
+        proc = run_cli(str(ARTICLE), "-q", cwd=str(self.tmp))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        expected = self.tmp / "the-flame-in-the-voice.pdf"
+        self.assertTrue(expected.exists(), list(self.tmp.iterdir()))
+
+    def test_output_directory_gets_derived_name(self):
+        proc = run_cli(str(ARTICLE), "-o", str(self.tmp) + "/", "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.tmp / "the-flame-in-the-voice.pdf").exists())
+
+    def test_stdout_output(self):
+        proc = subprocess.run(
+            [sys.executable, SCRIPT, str(ARTICLE), "-o", "-"],
+            capture_output=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        self.assertEqual(proc.stdout[:5], b"%PDF-")
+        self.assertIn(b"wrote 1 page", proc.stderr)
+
+    def test_paper_and_font_size_flags(self):
+        out = self.tmp / "a4.pdf"
+        proc = run_cli(str(ARTICLE), "-o", str(out), "--paper", "a4",
+                       "--margin", "2cm", "--font-size", "12", "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reader = PdfReader(str(out))
+        box = reader.pages[0].mediabox
+        self.assertAlmostEqual(float(box.width), 595.2756, places=1)
+        self.assertAlmostEqual(float(box.height), 841.8898, places=1)
+
+    def test_malformed_html_still_converts(self):
+        out = self.tmp / "broken.pdf"
+        proc = run_cli(str(MALFORMED), "-o", str(out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = squash(pdf_text(out))
+        self.assertIn("Unclosedparagraphone", text)
+        self.assertIn("looseitemone", text)
+        self.assertIn("brokencell", text)
+
+    def test_richer_h1_suppresses_duplicate_title(self):
+        page = self.tmp / "subset.html"
+        # Tagline before the h1, like a hero block: the h1 still counts for dedup.
+        page.write_text(
+            "<html><head><title>Natalie Spiva</title></head><body><main><article>"
+            "<p>tagline first</p>"
+            "<h1>Natalie Cole-Clift Spiva <a class=\"headerlink\" href=\"#x\">¶</a></h1>"
+            "<p>Paragraph text here.</p></article></main></body></html>")
+        out = self.tmp / "subset.pdf"
+        proc = run_cli(str(page), "-o", str(out), "-q")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = squash(pdf_text(out))
+        self.assertEqual(text.count("NatalieCole-CliftSpiva"), 1)
+        self.assertNotIn("¶", text)
+        self.assertIn("Paragraphtexthere", text)
+
+    # -- failures --------------------------------------------------------
+    def test_missing_file_exits_1(self):
+        proc = run_cli(str(self.tmp / "nope.html"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("no such file", proc.stderr)
+
+    def test_empty_page_exits_3_without_writing_file(self):
+        out = self.tmp / "empty.pdf"
+        proc = run_cli(str(EMPTY), "-o", str(out))
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("no readable content", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_bad_font_size_exits_2(self):
+        proc = run_cli(str(ARTICLE), "--font-size", "99")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--font-size", proc.stderr)
+
+    def test_missing_output_dir_exits_1(self):
+        proc = run_cli(str(ARTICLE), "-o", str(self.tmp / "nope" / "x.pdf"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("output directory does not exist", proc.stderr)
+
+    def test_non_file_directory_input_exits_1(self):
+        proc = run_cli(str(self.tmp))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("is a directory", proc.stderr)
+
+
+class UnitTests(unittest.TestCase):
+    def test_clean_title(self):
+        self.assertEqual(
+            page2pdf.clean_title("The Flame in the Voice — Example Site"),
+            "The Flame in the Voice",
+        )
+        self.assertEqual(page2pdf.clean_title("A Page Title | Site"),
+                         "A Page Title | Site")  # head too short to be a title
+        self.assertEqual(page2pdf.clean_title("Plain title"), "Plain title")
+        self.assertEqual(page2pdf.clean_title("  spaced\n\nout  "), "spaced out")
+
+    def test_extract_title_falls_back_to_h1(self):
+        soup = page2pdf.make_soup("<html><body><h1>Heading As Title</h1><p>x</p></body></html>")
+        self.assertEqual(page2pdf.extract_title(soup), "Heading As Title")
+
+    def test_parse_length(self):
+        self.assertEqual(page2pdf.parse_length("0.75"), 54.0)
+        self.assertEqual(page2pdf.parse_length("0.75in"), 54.0)
+        self.assertAlmostEqual(page2pdf.parse_length("2cm"), 56.6929, places=3)
+        self.assertEqual(page2pdf.parse_length("20mm"), 72.0 * 20 / 25.4)
+        self.assertEqual(page2pdf.parse_length("72pt"), 72.0)
+        with self.assertRaises(Exception):
+            page2pdf.parse_length("abc")
+
+    def test_derive_output_name(self):
+        self.assertEqual(
+            page2pdf.derive_output_name("My Great Article!", "https://x.test/a/b"),
+            "my-great-article.pdf",
+        )
+        self.assertEqual(
+            page2pdf.derive_output_name("", "https://x.test/some/page.html"),
+            "some-page.pdf",
+        )
+        self.assertEqual(page2pdf.derive_output_name("", "https://x.test/"), "x-test.pdf")
+
+    def test_resolve_ref_uses_base_url(self):
+        soup = page2pdf.make_soup("<html><body><p>x</p></body></html>")
+        builder = page2pdf.Builder(
+            base_url="https://example.com/dir/page.html",
+            session=None, embed_images=False,
+            frame_width=400, frame_height=600, base_styles={},
+        )
+        self.assertEqual(builder.resolve_ref("/a/b"), "https://example.com/a/b")
+        self.assertEqual(builder.resolve_ref("rel.html"), "https://example.com/dir/rel.html")
+        self.assertEqual(builder.resolve_ref("mailto:a@b.c"), "mailto:a@b.c")
+        self.assertIsNone(builder.resolve_ref("#section"))
+        self.assertIsNone(builder.resolve_ref("javascript:void(0)"))
+        self.assertIsNone(builder.resolve_ref("ftp://example.com/f"))
+        self.assertIsNone(builder.resolve_ref(None))
+        self.assertIsNone(builder.resolve_ref("   "))
+
+    def test_inline_renderer_escapes_and_forms_tags(self):
+        soup = page2pdf.make_soup(
+            "<p>a <b>b</b> <a href='/x'>link</a> <code>c</code> 1 &lt; 2<br>next</p>")
+        builder = page2pdf.Builder(
+            base_url="https://e.test/p/", session=None, embed_images=False,
+            frame_width=400, frame_height=600, base_styles={}, base_size=10.5,
+        )
+        markup = builder.inline(soup.find("p"))
+        self.assertIn("<b>b</b>", markup)
+        self.assertIn('href="https://e.test/x"', markup)
+        self.assertIn('<font name="Courier"', markup)
+        self.assertIn("1 &lt; 2", markup)
+        self.assertIn("<br/>", markup)
+        self.assertNotIn("<a ", markup)
+
+    def test_strip_junk_keeps_article_header(self):
+        soup = page2pdf.make_soup(
+            "<html><body><header><p>PAGE-HEADER</p></header>"
+            "<article><header><h1>ARTICLE TITLE</h1></header>"
+            "<p>body</p></article><footer><p>PAGE-FOOTER</p></footer></body></html>")
+        page2pdf.strip_junk(soup)
+        text = soup.get_text()
+        self.assertNotIn("PAGE-HEADER", text)
+        self.assertNotIn("PAGE-FOOTER", text)
+        self.assertIn("ARTICLE TITLE", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
