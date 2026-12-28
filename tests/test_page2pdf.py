@@ -286,6 +286,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("--font-size", proc.stderr)
 
+    def test_bad_timeout_exits_2(self):
+        # urllib3 raised a raw ValueError traceback for <= 0; a bad flag
+        # should be a usage error like --font-size.
+        for bad in ("0", "-1"):
+            proc = run_cli(str(ARTICLE), "--timeout", bad)
+            self.assertEqual(proc.returncode, 2, (bad, proc.stderr))
+            self.assertIn("--timeout", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
     def test_missing_output_dir_exits_1(self):
         proc = run_cli(str(ARTICLE), "-o", str(self.tmp / "nope" / "x.pdf"))
         self.assertEqual(proc.returncode, 1)

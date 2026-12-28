@@ -1242,6 +1242,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if not (6.0 <= args.font_size <= 36.0):
         parser.error("--font-size must be between 6 and 36")
+    # requests/urllib3 raise a bare ValueError for <= 0, which leaks a
+    # traceback at the user; catch it here like the other bad flags instead.
+    if not (args.timeout > 0):
+        parser.error("--timeout must be greater than 0")
 
     page = load_page(args.url, args)
     soup = make_soup(page.html)
